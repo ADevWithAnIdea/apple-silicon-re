@@ -1,22 +1,17 @@
 # UAT SPTM Dispatch
 
-This document is written against m1n1 commit
-`f5f8d2c7027d4ae37e4db27ea33720fe98151445` on 2026-07-27.
+This document is written against Gravity Bootloader commit
+`6a5bdfff91eb729319f7a53d2620dcb2e7c31f43` on 2026-11-3.
 
 This document covers the UAT SPTM dispatch table, which manages the page tables
 for the AGX GPU's address-translation unit, as well as SAPT, a novel security
 feature present on T8140.
 
-- **Table 7** `UAT` — endpoints 0..12 (13)
+- **Table 7** `UAT` — endpoints 0..13 (14)
 
 The GPU's UAT tables are ARM64-style 16K-granule page tables, already
 understood in the GPU RE work; this document bridges that understanding to the
 SPTM implementation.
-
-**NOTE:** our emulator has an issue where it hangs very quickly after boot
-makes it to the login screen. We believe this documentation is largely correct
-despite this shortcoming. If we discover the root cause of this issue, this
-document will be updated with that information.
 
 ## 1. SAPT
 
@@ -63,19 +58,13 @@ or unmap changes permissions:
   a firmware-alias violation. Unmap returns pages to no access.
 - **Policy 2** grants each mapped page the access its map options request, only
   ever adding access, and does not flag an already-granted page. Unmap leaves
-  permissions in place; a page returns to no access only when it is retyped or
-  freed.
+  permissions in place; a page returns to no access only when it is retyped,
+  freed, or access is explicitly revoked.
 
 ### 1.3 Publishing Changes
 
 Real SPTM publishes every SAPT change to the fabric using the GXF-guarded
 cache-maintenance instructions described in the XNU bootstrap document.
-
-Our emulator performs the SAPT changes then simply skips the guarded flush. So
-far this has worked fine (we don't believe the hang is due to this and will
-update the doc if this turns out to be false). It is likely that an emulator
-could simply give the GPU access to all memory rather than faithfully
-implementing SAPT.
 
 ## 2. Boot Handoff
 
@@ -103,8 +92,7 @@ count.
 SPTM reads the following, but current emulation does not model them:
 
 - `issue-gmmu-tlbis-at-retype`: whether to invalidate the GPU MMU TLB when a
-  page is retyped. This target enables it; the emulator does not yet issue that
-  invalidation, which is a suspected cause of the hang noted above.
+  page is retyped.
 - `uat-enforce-gpu-carveout`: whether to restrict GPU virtual addresses to a
   carveout window. Off on T8140.
 - `gpu-iouat`: the UAT enable gate; when absent, UAT is enabled.
@@ -121,8 +109,12 @@ result, and XNU re-enters through the matching continue endpoint until the
 operation finishes.
 
 Every endpoint identifies its target state object by physical address in `x0`
-(section 3.1); `get_info` is the exception, taking a query selector in `x0`
-instead. Every `va` below is a GPU virtual address.
+(section 3.1) with two exceptions:
+
+- `get_info` takes a query selector
+- `revoke_sapt_multipage` takes a PA of a page-address array
+
+Every `va` below is a GPU virtual address.
 
 | id | name | in m1n1 | behavior | inputs | output |
 |---:|------|---------|----------|--------|--------|
@@ -139,6 +131,7 @@ instead. Every `va` below is a GPU virtual address.
 | 10 | `set_ctx_id`                | yes    | Bind a state object's roots into a GPU context slot. | `x1` context id | success |
 | 11 | `remove_ctx_id`             | mostly | Unbind a GPU context slot. | — | success |
 | 12 | `get_info`                  | mostly | Return a queried UAT parameter. | `x0` selector | queried value |
+| 13 | `revoke_sapt_multipage`     | no | (macOS 27+ only) Revoke access to a batch of physical pages via SAPT | `x0` PA of array of 64-bit page PAs, `x1` count (1...128 inclusive) | success |
 
 ### 3.1 {Init, Destroy} State (Endpoints 0, 1)
 
@@ -214,7 +207,7 @@ base, page count} ranges. The begin endpoint first copies that list into the
 state object (bounded by `uat-segment-limit`), then processes it in
 `uat-mapping-limit`-page chunks, resuming from the copy (location determined by
 the cursor) on each continue; both drive the SAPT updates described in section
-1.
+1 and increment/decrement the refcounts in the frame table dict respectively.
 
 `map_page_begin` accepts option bits 0–3, 8–9, and 16–19; all other option bits
 must be zero. Bits 16–19 have no effect on the leaf descriptor. Combinations
@@ -260,12 +253,6 @@ associated with each unmapped frame.
 
 The guarded per-page or global operations performed here publish the
 corresponding SAPT permission changes and are described in section 1.3.
-
-Our emulator instead writes `0` to the entire leaf descriptor, cleans that
-write to the point of coherency, and performs a broad UAT invalidation. It
-applies the SAPT permission change but substitutes a point-of-coherency clean
-for the guarded publication operation. It does not write `0` to the
-handoff-slot state field or model the frame-reference accounting.
 
 Similar to DART, m1n1 fully understands the page-table format, but provides a
 higher layer of abstraction (combining table + leaf installation) than SPTM
@@ -334,3 +321,18 @@ the boot-seeded geometry instead of hardcoding it.
 | 7 | upper bound of the permitted GPU virtual-address window |
 | 8 | the state-object size |
 | 9 | XNU/PAPT virtual address mapping the shared TTBR1 table whose physical address is `gfx-shared-l2-region-base` |
+
+### 3.6 Revoke SAPT Multipage (Endpoint 13)
+
+First added in macOS 27, this endpoint uses SAPT to revoke GPU access to a
+range of PAs. First it checks:
+
+- The array PA is 16kb aligned and within managed ram
+- For all pages, `ro_refcount` and `wx_refcount` in the frame-table dict must be zero
+- Its SAPT permission must currently grant some access.
+
+Then, if all checks pass, SAPT is updated and the custom instruction
+`0x00201330` is run bracketed by `dsb oshnxs` barriers.
+
+This can be stubbed to return success without performing any work in an
+emulator.

@@ -6,7 +6,7 @@ These docs were written based on extensive disassembly of the SPTM binary as
 found on the MacBook Neo (T8140) on firmware version 26.6 beta 4, as well
 as the 26.5 KDK.
 
-Parts have been updated for 27.0 Beta 3 2 for the MacBook Air M5.
+Parts have been updated for 27.2 for the MacBook Air M5.
 
 ## Scope
 
@@ -54,13 +54,16 @@ XNU reaches SPTM via `genter`, we patch `genter` to `HVC #0` so that m1n1
 can trap and emulate sptm functionality. One 64-bit dispatch word in `x16`:
 
 ```
-bits 63:56  reserved (zero)
+bits 63:56  command     (8)
 bits 55:48  domain      (8)
 bits 47:40  reserved (zero)
 bits 39:32  table       (8)
 bits 31:0   endpoint    (32)
 x16 = (domain << 48) | (table << 32) | endpoint
 ```
+
+`command` is only populated during XNU/SK control transfers, and if populated
+all other bits are zero. For regular dispatch calls, `command` is zero.
 
 Arguments in `x0..xN`; primary result in `x0`.  Some endpoints also write a
 per-CPU scratch page (specified per-endpoint).
@@ -126,6 +129,13 @@ SK (domain 3) only has a single table, see [exclaves.md](exclaves.md)
 
 Every file contains details of both the pre xnu handoff and the runtime
 endpoint emulation.
+
+### macOS 27.2 Updates
+
+An emulator written for macOS 26.6.2 is mostly forward compatible with an
+emulator written for macOS 27.2. The changes mostly consist of additions, with
+only some stuff in XNU_BOOTSTRAP and TXM needing modifications to existing
+code.
 
 ## Legal
 

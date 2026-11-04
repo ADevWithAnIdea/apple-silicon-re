@@ -1,7 +1,7 @@
 # TXM SPTM Dispatch
 
-This document describes the minimal permissive TXM shim tested with macOS 26.x
-on T8140. The configuration reached WindowServer and the login screen.
+This document is written against Gravity Bootloader commit
+`b495abd0` on 2026-11-3.
 
 Unlike the other SPTM tables, we make no attempt to reproduce or describe
 TXM's security functionality. The goal is only to provide the minimal ABI and
@@ -11,7 +11,7 @@ and leaves code-signature validation and policy enforcement to XNU and AMFI.
 Understanding of how TXM is used can be found in the open XNU source.
 Information about the XNU-visible TXM data structures is available in the KDK.
 
-- **Domain 2, table 0** `TXM/XNU` — selectors 0..51
+- **Domain 2, table 0** `TXM/XNU` — selectors 0..52
 
 ## 1. Calling Convention
 
@@ -148,6 +148,7 @@ dereferences it.
 | 49 | Image4SetNonce | `NOT_PERMITTED` | yes | Deliberately refused. |
 | 50 | Image4RollNonce | `NOT_PERMITTED` | yes | Deliberately refused. |
 | 51 | Image4GetNonce | `NOT_PERMITTED` | yes | Deliberately refused. |
+| 52 | Image4SetNonceDigest | `SUCCESS` | yes | New in macOS 27 |
 | other | unsupported selector | `NOT_SUPPORTED` | not called | |
 
 ## 5. Selector 2: GetCodeSigningInfo
@@ -210,3 +211,27 @@ not conflict.
 
 If the goal is simply a working emulator, all of this information is
 irrelevant.
+
+## macOS 27+ Updates
+
+The entire emulator can be reused with the following three changes:
+
+GetCodeSigningInfo (endpoint 2, the only nontrivial endpoint) returns
+
+```text
+SUCCESS [txm_info_page + 0x1000, txm_info_page + 0x318, 0, 0, 0, txm_info_page]
+```
+
+| Location | Value | Purpose |
+|---|---|---|
+| `txm_info_page` + 0x190 | `txm_info_page` | Policy self-pointer |
+| `txm_info_page` + 0x2d8 | 1 (byte) | Code signing disabled |
+| `txm_info_page` + 0x318 | 1 (byte) | Developer mode |
+| `txm_info_page` + 0x430 | 1 (byte) | Address-space debug state |
+
+RegisterAddressSpace (endpoint 35) now returns `SUCCESS [txm_info_page+0x400]`
+
+Image4SetNonceDigest (endpoint 52) is new and can be stubbed to SUCCESS.
+
+It's possible that these changes are backwards compatible with 26.6.2 though
+this is not tested.

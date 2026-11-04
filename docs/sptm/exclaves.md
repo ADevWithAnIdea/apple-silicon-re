@@ -1,7 +1,7 @@
 # Exclaves SPTM Dispatch
 
-This document is written against m1n1 commit
-`ee4e262ffbdd68d352f7ade798ebc5e4c8c8f6e3` on 2026-08-15.
+This document is written against Gravity Bootloader commit
+`6a5bdfff91eb729319f7a53d2620dcb2e7c31f43` on 2026-11-3.
 
 This document covers the SPTM interfaces required to bootstrap ExclaveCore on
 T8142 (running macOS 27.0 Beta 3 2), and dispatch calls between XNU and cL4:
@@ -40,22 +40,25 @@ calls Exclaves, and another when SPTM calls Exclaves.
 
 ### 1.2 Frame state
 
-Endpoints 1 through 3 use the same shared frame table as XNU.  RETYPE must
+Endpoints 1 through 3 use the same shared frame table as XNU. RETYPE must
 leave the frame type and type-specific body coherent for both callers.
 
 For transitions involving the SK CPU-frame types (`SK_DEFAULT`,
 `SK_SHARED_RO`, `SK_SHARED_RW`, and `SK_XNU_CONTENT`), `x3` has these observed
 flags:
 
-- Bit 0 imports tagged XNU content into SK. Acquire the data frame's
-  tagged-PAPT state and increment the corresponding `XNU_TAG_STORAGE` frame's
-  `tag_storage_count`.
+- Bit 0 requests tagged ownership when importing an `XNU_DEFAULT` frame.
+  XNU must first release any existing tagged-PAPT reference through
+  UNTAG_PAPT_MULTIPAGE. Import sets the data frame's tagged state and
+  increments `sk_tag_storage_count` in its corresponding
+  `XNU_TAG_STORAGE` frame.
 - Bit 1 marks an SK shared frame as realtime. Record that state and make its
   XNU PAPT alias non-cacheable.
 
-When an SK CPU frame returns to `XNU_DEFAULT`, clear its realtime state and,
-if it was tagged, release its tag-storage reference. Clean and invalidate the
-frame before completing the ownership handoff.
+Tagged state and its SK tag-storage reference survive transitions between
+SK CPU-frame types. When the frame returns to `XNU_DEFAULT`, release its
+SK tag-storage reference and clear its tagged and realtime state. Leaving
+realtime state also restores the normal cacheability of its XNU PAPT alias.
 
 ## 2. DART SK
 

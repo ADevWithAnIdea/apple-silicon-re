@@ -1,13 +1,13 @@
 # NVMe SPTM Dispatch
 
-This document is written against m1n1 commit
-`f5f8d2c7027d4ae37e4db27ea33720fe98151445` on 2026-07-27.
+This document is written against Gravity Bootloader commit
+`6a5bdfff91eb729319f7a53d2620dcb2e7c31f43` on 2026-11-3.
 
 Real SPTM does significant validation on all requests; we do our best to
 document it here, even though most if not all is required for a functioning
 emulator. However, we know that it is not complete.
 
-- **Table 6** `NVME`, endpoints 0..8 (9)
+- **Table 6** `NVME`, endpoints 0..9 (10)
 
 Related but separate: **Table 5** `SART` (the ANS DMA address-allowlist)
 
@@ -102,6 +102,7 @@ to call these in an allowed order.
 | 6 | Program IO submission queue | `iosq_pa` | Validates and caches the IO submission queue base, then writes `IOSQ` through the selected BAR aperture. |
 | 7 | Program IO completion queue | `iocq_pa` | Validates and caches the IO completion queue base, then writes `IOCQ` through the selected BAR aperture. |
 | 8 | Program ANS SHA aperture | `sha_pa`, `sha_size`, packed-write config | If ANS SHA support was seeded, validates the SHA buffer and programs the SHA aperture/register state. |
+| 9 | Set submission-queue entry (macOS 27+) | `x0`=qid, `x1`=cid, `x2`=tail | In non-linear mode, publish the CID's staged shadow TCB into the live TCB span at submission-queue slot `tail`. |
 
 ### 2.1 Enable CoastGuard (endpoint 0)
 
@@ -128,7 +129,7 @@ by XNU: the exact pages XNU wants ANS to DMA to or from for this command.
 Endpoint 1 takes a mostly-built 0x80-byte TCB template from XNU plus a separate
 segment list of requested DMA pages. It then claims the CID and copies the TCB
 template and zeros the template PRP fields. Detailed validation is performed on
-the segment list.  The segment-list buffer is checked to ensure it's nonzero,
+the segment list. The segment-list buffer is checked to ensure it's nonzero,
 located in main memory, `count * 8` bytes are readable by SPTM, the buffer does
 not cross a 16k page boundary, that `count <= 0x101`.  It is also checked
 against the TCB template, specifically, if `count=0` then the `length` field in
@@ -147,9 +148,15 @@ After validation, each PRP page has its mapping refcount incremented in the
 frame table. If `dma_flags` bit 0 is set (the TCB byte at offset `0x01`), the WX
 refcount is incremented, otherwise the RO refcount.
 
-Finally, the PRP fields in the TCB that were previously zeroed are rebuilt
-using values from the validated list, and then written to the live TCB slot.
-Per CID state is recorded for unmap later.
+Finally, SPTM rebuilds the TCB's PRP fields using the validated segment list.
+In linear mode, it writes the TCB directly into the live span at index `cid`
+and marks the command live. In non-linear mode, it writes the TCB into the
+shadow span at index `cid` and marks the command prepared. Endpoint 9 must
+then publish that shadow TCB into the live span at the selected submission-queue
+tail slot before the command becomes live.
+
+SPTM retains the command's queue, DMA-page references, and other per-CID
+state for teardown by endpoint 2.
 
 For one or two requested pages, SPTM writes the validated addresses directly
 into TCB PRP1 and PRP2. For more than two pages, it writes the first address to
@@ -168,9 +175,17 @@ spans and endpoint 1 writes into the later pair. Endpoint 0 always programs the
 physical addresses of the first pair into the NVMMU. Each span has the size
 specified in Section 1.
 
-Endpoint 2 validates the recorded CID state, invalidates and clears the live
-TCB slot, releases the recorded PRP pages by decrementing the refcounts that
-were previously incremented, clears scratch state, and frees the CID.
+Endpoint 2 validates the recorded CID state and tears down a live command.
+In linear mode, the live TCB is indexed directly by `cid`. In non-linear
+mode, SPTM clears the shadow TCB at index `cid`, uses the CID-to-tail
+association recorded by endpoint 9 to locate and clear the live TCB, and
+resets that association to empty.
+
+TCB teardown and NVMMU invalidation occur on the initial, non-retry call.
+The transaction-layer workaround may then require a retry, as described below.
+Once teardown completes, SPTM releases the recorded PRP pages by decrementing
+their mapping reference counts, clears the command's scratch state, and frees
+the CID.
 
 If `nvme-prp-flush-wa` was seeded from ADT and `count > 0x10`, endpoint 1
 issues `dsb sy` and clean+invalidates the PRP-list slot. For `count < 0x100`,
@@ -257,3 +272,34 @@ with the allowed-function gating. Generally the checks are: each address is
 page-aligned and lies in the trusted NVMe I/O range, queue sizes are within
 their limits, and a repeated call must match the value cached the first time.
 These can be skipped in the emulator.
+
+### 2.5 Set Submission-Queue Entry (Endpoint 9)
+
+Args: `x0 = qid`, `x1 = cid`, `x2 = tail`
+
+In non-linear submission-queue mode (`nvme-linear-sq` absent), preparing a
+command and publishing its DMA metadata are separate operations. SPTM keeps
+two TCB spans for each queue:
+
+- The shadow span is indexed by command ID. Endpoint 1 validates the command's
+  buffers and builds its `0x80`-byte TCB here.
+- The live span is indexed by submission-queue position and is programmed into
+  the NVMMU. Endpoint 9 copies the prepared shadow TCB for `cid` into live
+  slot `tail`.
+
+For example, a command with CID 42 submitted at queue position 7 uses shadow
+TCB 42 and live TCB 7. The TCB holds the command's DMA translation metadata;
+it is separate from the NVMe submission-queue entry.
+
+The queue ID must be 0 or 1, and both `cid` and `tail` must be below the
+configured queue-entry count. The command must have been prepared for the
+selected queue and must not already have a live placement. SPTM records the
+selected tail slot so endpoint 2 can remove that live TCB when the command
+is unmapped.
+
+Publication orders the TCB contents before its leading command halfword,
+preventing the controller from observing a partially written record. This
+endpoint does not ring the submission-queue doorbell.
+
+This endpoint is available only in non-linear mode. In linear mode, endpoint 1
+publishes directly into the live TCB span.

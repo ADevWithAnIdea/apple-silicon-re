@@ -1,12 +1,13 @@
 # DART SPTM Dispatch
 
-This document is written against m1n1 commit
-`f5f8d2c7027d4ae37e4db27ea33720fe98151445` on 2026-07-27.
+This document is written against Gravity Bootloader commit
+`6a5bdfff91eb729319f7a53d2620dcb2e7c31f43` on 2026-11-3.
 
 This document covers the T8110 DART XNU SPTM dispatch tables (t8140 registers
-only these; the 26.5 GEN3/T6000 DART tables are absent, SK is not supported).
+only these; the 26.5 GEN3/T6000 DART tables are absent, see `exclavs.md` for
+the SK facing DART selectors).
 
-- **Table 3** `T8110_DART_XNU` — endpoints 0..16 (17)
+- **Table 3** `T8110_DART_XNU` — endpoints 0..18 (19)
 
 The overall behavior of DART (and other IOMMUs) save for some MMIO is already
 understood in m1n1; this document bridges the existing understanding to the
@@ -110,6 +111,11 @@ Current boot traces heavily exercise endpoints 0, 2, 3, 5, 6, and 8. Endpoint
 of the normal happy path. We do not currently have normal-boot evidence for
 endpoints 1, 7, or 9-16.
 
+In the table below, `id` is directly used in the emulator to route commands;
+`name` is what we believe the endpoint is supposed to do; `in m1n1` describes
+if the behavior already exists in upstream m1n1, mostly means it exists but
+needs some refactoring to fit sptm's implementation.
+
 | id | name | in m1n1 | behavior | inputs |
 |---:|------|----------|----------|--------|
 | 0 | map table | mostly | Install a DART page-table page for a SID at the requested DVA/level. Root installs also program SID TCR/TTBR. | `x1`=sid, `x2`=dva, `x3`=level, `x4`=table PA |
@@ -129,11 +135,8 @@ endpoints 1, 7, or 9-16.
 | 14 | set SMMU STT index | no | On later DART versions, write an STT index to every associated SMMU and wait for completion. | `x1`=STT index |
 | 15 | zero transaction limits | no | Write zero to `TEQRESERVE` and `TLIMIT` on every TRAD instance. | no additional required args |
 | 16 | clear selected exceptions | mostly | Read a 0x24-byte exception description and clear selected per-SID exceptions on one TRAD instance. | `x1`=exception-description pointer |
-
-`id` is directly used in the emulator to route commands; `name` is what we
-believe the endpoint is supposed to do; `in m1n1` describes if the behavior
-already exists in upstream m1n1, mostly means it exists but needs some
-refactoring to fit sptm's implementation.
+| 17 | reserved | N/A | Not populated | |
+| 18 | disable all interrupts (macOS 27+) | mostly | Acknowledge pending interrupts and clear all intrrupt sources on every TRAD instance | no additional required args |
 
 ### 2.1 Map and Unmap Table (endpoints 0, 1)
 
@@ -172,6 +175,12 @@ physical address of an array containing one 64-bit target PA for each 16 KiB
 DART page covered by the range. The DVA and size need not be page-aligned;
 SPTM encodes the valid portion of the first and last pages in the leaf
 `SP_START` and `SP_END` fields.
+
+Both endpoints require the selected SID to have a valid per-SID state record
+and be configured for translation. A bypass, remap, or otherwise
+non-translating SID is rejected before any leaf is modified. This checks the
+SID's translation configuration, rather than merely whether its hardware
+stream-enable bit is currently set.
 
 It walks the page-table topology previously installed by endpoint 0 and writes
 one leaf PTE for each PA-list entry. It does not allocate or install missing
@@ -284,6 +293,10 @@ SPTM reads the following information from the DART hardware:
 - any hardware-locked TCR, TTBR, and APF registers needed to verify that their
   live values match the configuration established during boot.
 
+Initialization rejects a pre-Gen3 DART configuration combining three-level
+translation, noncompliant dead mappings, and DVA-range flushing
+(`flush-by-dva`).
+
 From this information, SPTM records the common hardware version, the exclusive
 physical-address limit, the SID capacity, the number of 32-bit words required
 to represent all SIDs, CTC-prefetch support, the effective `flush-by-dva`
@@ -358,6 +371,19 @@ index and must be below the SMMU limit recorded by endpoint 6. Write the low
 16 bits of `x1` to offset `0x80` of every associated SMMU register block, then
 poll each register until bit 31 is zero.
 
+### 2.8 Disable All Interrupts (endpoint 18)
+
+Args: `x0 = dart-id`
+
+For every TRAD instance belonging to the selected DART, SPTM writes
+`0xffffffff` to the version-dependent interrupt-status register, issues
+`DSB SY`, writes zero to the interrupt-enable register, issues another
+`DSB SY`, and reads the status register back.
+
+Unlike endpoints 10 and 11, this operation also masks future interrupts.
+It applies to every instance and takes no SID, instance selector, or
+interrupt-mask argument.
+
 ### 2.8 Misc (endpoints 12, 15, 16)
 
 Endpoint 12 reads one indexed TLB entry from the TRAD instance selected by
@@ -389,45 +415,10 @@ writes.
 If bit 1 of `DIAG_LOCK` is set afterward, issue a flush-unlock operation on
 every TRAD instance.
 
-### 2.9 Deviations in Our Emulator
-
-Unlike other tables, our DART emulator is full of hacks from trying to debug
-various strange hardware problems. Thus, we document our behavior here. It
-should likely not be replicated, but is here for future reference.
-
-- **Endpoint 0:** The first level-0 or level-1 request becomes the SID root,
-  and a later request at a shallower level may replace it. A root installation
-  derives and writes a new TCR, enables translation, and writes TTBR. Child
-  installations use a full SID invalidation, while root installation performs
-  no separate invalidation. A missing parent descriptor is accepted without a
-  write. To avoid the unavailable GXF cache operations, a child table outside
-  `pt-region-N` is replaced with a table page inside that region.
-- **Endpoint 2:** Missing intermediate tables may be installed using pages from
-  `pt-region-N`; if that cannot be done, processing stops and the endpoint
-  still returns success. A zero PA-list entry writes zero to the leaf instead
-  of mapping physical page zero. Only option bits 0 and 1 affect the PTE:
-  `UNCACHABLE`, the bit-3 replacement rule, bit-3 deferred invalidation, and
-  the `relaxed-rw-protections` frame-type policy are not implemented.
-- **Endpoint 3:** The options argument is ignored. Missing intermediate tables
-  and already-zero leaves are accepted. Leaves recorded from
-  `dapf-instance-N` are restored as identity mappings instead of being written
-  to zero. Our emulator always invalidates a nonempty valid range.
-- **Endpoint 5:** Our emulator programs the PIOGW and DAPF slices, reapplies
-  ADT-seeded SID remaps and boot-premap identity leaves, writes the known TCR
-  and TTBR values on every TRAD instance, writes the required stream-enable
-  bits, sets bit 4 in each GAPF clock-protection slice, and flushes every SID
-  whose registers or stream state it touched. It does not apply DART tunables,
-  restore `TLIMIT`, `TEQRESERVE`, TrustZone state, or performance counters, or
-  verify locked registers.
-- **Endpoint 6:** Our emulator makes extensive state changes during
-  initialization: it clears the DART error registers, reapplies the ADT-seeded
-  SID remaps and boot-premap identity mappings, and reads live TCR, TTBR, and
-  stream-enable state for use by endpoint 5. These are emulator shortcuts;
-  SPTM's endpoint 6 only updates internal state and performs no MMIO or
-  page-table writes.
-- **Endpoint 8:** Our emulator records the stream as enabled internally and
-  performs an additional full-SID invalidation after writing `ENABLE_STREAMS`;
-  SPTM does neither.
+Endpoint 18 writes `0xffffffff` to the (version dependent) interrupt-status
+register to every TRAD instance, issues `dsb sy`, writes zero to the
+interrupt-enable register, issues another `dsb sy` and then reads the status
+register back for every TRAD instance belonging to the given DART.
 
 ## 3. TXM Secure Channel
 
@@ -442,18 +433,18 @@ if they are present. This defines a reserved SEP-DART DVA range; it is scoped
 to the DART object for `/arm-io/dart-sep`, not to other DARTs that may use the
 same numeric DVA range.
 
-TXM also owns one physical secure-channel page. That page is frame type 61
-(`TXM_SEP_SECURE_CHANNEL`) in the SPTM frame table, and TXM selector 7 returns
-its PA and size to XNU. DART does not create that TXM state, but endpoint 2
-uses the frame type to validate SEP-DART mappings.
+TXM also owns one physical secure-channel page. That page is frame type 61 on
+macOS 26.6.2 or 62 in macOS 27+ (`TXM_SEP_SECURE_CHANNEL`) in the SPTM frame
+table, and TXM selector 7 returns its PA and size to XNU. DART does not create
+that TXM state, but endpoint 2 uses the frame type to validate SEP-DART
+mappings.
 
 For endpoint 2, if the secure-channel DVA range is present, enforce this rule
-for every mapped leaf on the SEP DART: the reserved DVA range may only map
-frame type 61, and frame type 61 may only be mapped inside the reserved DVA
-range. A mismatch is an SPTM violation. Normal DARTs with the same numeric DVA
-range are not affected.
+for every mapped leaf on the SEP DART: the reserved DVA range may only map type
+`TXM_SEP_SECURE_CHANNEL` inside the reserved DVA range. A mismatch is an SPTM
+violation. Normal DARTs with the same numeric DVA range are not affected.
 
-For endpoint 3, do not remove an existing leaf whose target PA has frame type
-61. Treat an attempt to unmap that leaf as an SPTM violation. Other unmaps
-write zero to the selected DART leaf as described in section 2.2; DAPF state
-does not change the DART unmap operation.
+For endpoint 3, do not remove an existing leaf whose target PA has type
+`TXM_SEP_SECURE_CHANNEL`. Treat an attempt to unmap that leaf as an SPTM
+violation. Other unmaps write zero to the selected DART leaf as described in
+section 2.2; DAPF state does not change the DART unmap operation.

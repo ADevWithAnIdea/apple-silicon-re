@@ -1,7 +1,7 @@
 # SART SPTM Dispatch
 
-This document is written against commit
-`f5f8d2c7027d4ae37e4db27ea33720fe98151445` on 2026-07-27.
+This document is written against Gravity Bootloader commit
+`6a5bdfff91eb729319f7a53d2620dcb2e7c31f43` on 2026-11-3.
 
 This document covers the SART SPTM dispatch tables
 
@@ -41,6 +41,9 @@ Additional handoff details:
 - `sart-throttle-offset`: an additional byte offset applied to every throttle
   register. If absent, use zero. Each register is a 32-bit register at
   `reg[0] + sart-throttle-offset + table_offset`.
+- `sart-throttle-disable`: if present, guarded unmap skips the throttle-drain
+  sequence. SPTM still clears the selected mapping slot and performs the
+  applicable power-canary and frame-reference bookkeeping.
 
 | Version | Status-register offsets | Control-register offsets | Activity mask |
 |---|---|---|---|
@@ -94,8 +97,7 @@ the supplied physical range to match it exactly.
 
 For every 16 KiB frame in the range, increment `ro_refcount` when `perm = 0`
 or `wx_refcount` when `perm = 1`. Endpoint 2 decrements the corresponding
-counter when the mapping is removed. Our emulator does not enforce these
-frame-table counters.
+counter when the mapping is removed.
 
 ### 2.3 Endpoint 2 Unmap Region
 
@@ -104,8 +106,17 @@ Args: `x0 = paddr`, `x1 = size`
 Endpoint behavior depends on whether `guard` is set in the stored mapping
 record.
 
-If `guard = 1`, SPTM first writes zero to every register forming the selected
-SART mapping slot. It then writes zero to each throttle control register and
+If `guard = 1`, SPTM first clears the registers forming the selected SART
+mapping slot and verifies that they read back as zero. The third register
+group is cleared and checked only when its descriptor base is nonzero in the
+selected SART layout.
+
+Throttle draining runs only when `sart-throttle-disable` is absent and the
+selected throttle layout contains registers. Otherwise, SPTM proceeds directly
+to power-canary release without accessing the throttle registers or returning
+a throttle retry.
+
+When draining runs, SPTM writes zero to each throttle control register and
 issues `DSB SY` after every write. It reads the corresponding status registers
 and considers activity present if any value has a nonzero bit under the
 version's activity mask.
@@ -130,7 +141,3 @@ two pages.
 After either path succeeds, SPTM writes zero to the mapping's internal record
 and decrements `ro_refcount` or `wx_refcount` for every 16 KiB frame according
 to the mapping's stored permission.
-
-Our emulator writes zero to the selected SART mapping slot, performs the
-power-canary check when applicable, and returns success. It does not access the
-throttle registers or return the retry result.

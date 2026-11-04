@@ -1,7 +1,7 @@
 # XNU Bootstrap -- Clean-Room Functional Specification (DRAFT)
 
-This document is written against m1n1 commit
-`844ffc7232ec3ee21ece59eab2d70e3cc443fe8e` on 2026-07-31.
+This document is written against Gravity Bootloader commit
+`6a5bdfff91eb729319f7a53d2620dcb2e7c31f43` on 2026-11-3.
 
 This document covers the boot handoff and the XNU_BOOTSTRAP table (domain 0,
 table 0).
@@ -214,6 +214,8 @@ in the 26.6 beta 4 SPTM binary has the same order. The KDK calls values 36 and
 37 `XNU_RESERVED_1` and `XNU_RESERVED_2`; the SPTM binary names them
 `XNU_CPUTRACE_PA_BUFFER` and `XNU_CPUTRACE_VA_BUFFER`.
 
+This table changes slightly in macOS 27, see section 3 for updates.
+
 | value | name |
 |------:|------|
 | 0 | `SPTM_UNTYPED` |
@@ -294,9 +296,27 @@ with `XNU_RO`, and the SEP secure-channel page with
 `TXM_SEP_SECURE_CHANNEL`.
 
 `kind` is a libsptm classification byte (its use is in the frame-type params,
-below). We only ever emit **2** (page-table/root) and **5** (data). Kinds 0, 1,
-3, 4 also exist but we don't use them; libsptm treats 1 as another table class,
-and 0/3/4 we haven't characterized.
+below): 
+
+| kind | class | frame types |
+|---:|---|---|
+| 0 | Other/internal | SPTM_UNUSED, SPTM_DEFAULT, SPTM_RO, SPTM_CODE, SPTM_TXM_CODE, SPTM_XNU_CODE, TXM_RO, TXM_RW, TXM_CPU_STACK, TXM_THREAD_STACK, TXM_ADDRESS_SPACE_TABLE, TXM_MALLOC_PAGE, TXM_SLAB_TRUST_CACHE, TXM_SLAB_PROFILE, TXM_SLAB_CODE_SIGNATURE, TXM_SLAB_CODE_REGION, TXM_SLAB_ADDRESS_SPACE, TXM_BUCKET_1024, TXM_BUCKET_2048, TXM_BUCKET_4096, TXM_BUCKET_8192, TXM_LOG |
+| 1 | CPU root table | SPTM_KERNEL_ROOT_TABLE, XNU_USER_ROOT_TABLE, XNU_SHARED_ROOT_TABLE, XNU_STAGE2_ROOT_TABLE |
+| 2 | CPU page table | SPTM_PAGE_TABLE, XNU_PAGE_TABLE, XNU_PAGE_TABLE_SHARED, XNU_PAGE_TABLE_ROZONE, XNU_PAGE_TABLE_COMMPAGE, XNU_STAGE2_PAGE_TABLE |
+| 3 | CPU data | SPTM_XNU_CODE_DBG_RW, XNU_DEFAULT, XNU_RO, XNU_RO_DBG_RW, XNU_USER_EXEC, XNU_USER_DEBUG, XNU_USER_JIT, XNU_USER_TPRO, XNU_ROZONE, XNU_COMMPAGE_RW, XNU_COMMPAGE_RO, XNU_COMMPAGE_RX, XNU_KERNEL_RESTRICTED, XNU_CPUTRACE_PA_BUFFER, XNU_CPUTRACE_VA_BUFFER, TXM_DEFAULT, TXM_FREE_LIST, TXM_BULK_DATA, TXM_BULK_DATA_READ_ONLY, TXM_SEP_SECURE_CHANNEL, SK_DEFAULT, SK_SHARED_RO, SK_SHARED_RW, SK_XNU_CONTENT |
+| 4 | Tag storage | XNU_TAG_STORAGE |
+| 5 | IOMMU table | SPTM_IOMMU_BOOTSTRAP, XNU_IOMMU |
+| 6 | I/O or untyped | SPTM_UNTYPED, XNU_IO, XNU_PROTECTED_IO, XNU_COPROCESSOR_RO_IO, XNU_RESTRICTED_IO, XNU_RESTRICTED_IO_RO, XNU_RESTRICTED_IO_TELEMETRY, SK_IO |
+| 7 | Sub-page user roots | XNU_SUBPAGE_USER_ROOT_TABLES |
+
+Populate each type's kind at offset 0x01 according to its metadata class.  In
+the 26.6.2 emulator, we only ever emit **2** (page-table/root) and **5** (data)
+which works fine. In the 27+ emulator, this breaks, so we must correctly set
+the kind byte according to this table.
+
+XNU's libsptm uses this classification when reading frame metadata directly,
+including mapping-reference queries, so incorrect kinds can make it interpret
+the wrong fields.
 
 ##### 1.2.2.3 Frame table (rel 0x40)
 
@@ -321,14 +341,16 @@ struct frame_entry {
     u8  type;                // read by XNU
     u8  flags;
     union {
-        struct {             // cpu_page — data page (RAM, kernel data, DMA targets)
-            u8  _rsvd0[4];
-            u32 ro_refcount; // read by XNU: ro+wx summed is the total mapping
-            u32 wx_refcount; // count, freed when count = 0
+        struct {             // CPU data
+            u8  state;       // entry +0x04: bit 2 tagged, bit 3 realtime SK shared
+            u8  _rsvd5[3];
+            u32 ro_refcount; // entry +0x08
+            u32 wx_refcount; // entry +0x0c
         } cpu_page;
-        struct {             // XNU_TAG_STORAGE
-            u32 tag_storage_count;
-            u8  _rsvd8[8];
+        struct {             // XNU_TAG_STORAGE (used for both XNU and SK)
+            u32 xnu_tag_storage_count;    // entry +0x04: XNU references
+            u32 sk_tag_storage_count; // entry +0x08: SK references
+            u8  _rsvd12[4];
         } tag_storage;
         struct {             // page table (non-root)
             u8  level;
@@ -374,13 +396,12 @@ how XNU works and how real SPTM works.
 
 ##### 1.2.2.4 Frame-type params (rel 0x48)
 
-256 entries of length 0x90 bytes, indexed
-by frame-type value, zeroed first. Set offset 0x01 to 2 for page-table and
-root types (8, 9, 18-23 inclusive, 33, 34, 40) and 5 for all others. XNU's
+256 entries of length 0x90 bytes, indexed by frame-type value, zeroed first.
+Set offset 0x01 to the correct kind according to the table above.  XNU's
 libsptm reads this table (its pointer is handed over in `libsptm_state`) to
 interpret a frame's refcount body when XNU queries a frame directly — e.g.
-`sptm_frame_is_last_mapping`, which runs inside XNU — so it must be seeded,
-not left zero.
+`sptm_frame_is_last_mapping`, which runs inside XNU — so it must be seeded, not
+left zero.
 
 ##### 1.2.2.5 pt-attr table (rel 0x50)
 
@@ -593,9 +614,12 @@ the page to the new type. Certain type transitions carry side effects:
 - if the requested type is a root type, record 4k vs 16k and ASID
 
 Note: when to flush TLB is a complicated operation that was optimized in real
-SPTM.  Rather than understand the exact nature of this mechanism, we clear TLB
+SPTM. Rather than understand the exact nature of this mechanism, we clear TLB
 any time any type involved is a page-table/root type, or the new type is an IO
 type.
+
+Additionally, there can be additional interactions involving MTE and SK
+interactions that are described in exclaves.md.
 
 ##### 2.3.1.1 GXF Instructions
 
@@ -609,8 +633,7 @@ used to individually flush every page.
 Exactly what these instructions do is unknown and cannot be easily reverse
 engineered because we do not have the ability to actually run the instructions.
 We know they involve coprocessor cache visibility, but the exact behavior is
-not known. Experiments have shown that a simple `tlbi` is insufficient to
-replicate their behavior, even when combined with various `dsb` variants.
+not known.
 
 #### 2.3.2 MAP_PAGE (endpoint 2)
 
@@ -806,8 +829,8 @@ panic if unregistered.
 
 ## 3. Updates in macOS 27
 
-For macOS 27, use the handoff structure below and add the endpoint behavior in
-3.3. The page-table operations described above are otherwise unchanged.
+For macOS 27.2 on T8142, use the handoff structure below together with the
+endpoint, frame-metadata, and MTE updates in this section.
 
 ### 3.1 XNU handoff structure
 
@@ -875,9 +898,10 @@ have had their values changed:
 | 0x000 | 4 | version | `12` (previously 10) |
 | 0x070 | 8 | first tag-storage PA | same address as the outer handoff field at 0x2e0 |
 | 0x078 | 8 | tag-storage end PA | first tag-storage PA plus the outer tag-storage frame count times 16 KiB |
-| 0x0a8 | 8 | feature flags | `0x89`: MTE (`1 << 0`), the existing baseline feature (`1 << 3`), and SAPT (`1 << 7`) (previously 0x10) |
+| 0x0a8 | 8 | feature flags | `0x89`: MTE (`1 << 0`), the existing baseline feature (`1 << 3`), and SAPT (`1 << 7`) (previously 0x8) |
 
-It also had more items appended to the end of the struct:
+Also, some previously reserved fields at the end of the struct are now
+populated:
 
 | rel | size | field | required value |
 |----:|-----:|-------|----------------|
@@ -888,20 +912,51 @@ It also had more items appended to the end of the struct:
 | 0x100 | 8 | reserved | zero on physical systems |
 | 0x108 | 48 | reserved | zero |
 
-### 3.3 New XNU_BOOTSTRAP endpoints
+### 3.3 MTE
 
-macOS 27 adds the following domain-0, table-0 endpoints:
-jj
+In order to support MTE, some handoff values changed in our emulator:
+
+| Register | 26.6.2 emulator | 27+ emulator |
+|---|---|---|
+| TCR | 0x010800336511a511 | 0x310800736511a511 |
+| MAIR | 0x0c0d00ff01a040ff | 0x0c0d00f001a040ff |
+| SCTLR | 0x100010103414593d | 0x10001c103414593d |
+
+The rationale for these specific changes was:
+
+- TCR: adds TBI1 and MTX0/MTX1, providing the address/tag handling needed by the guest.
+- MAIR: changes attribute index 4 from ordinary Normal memory (0xff) to tagged Normal memory (0xf0).
+- SCTLR: enables ATA and ATA0, permitting allocation-tag accesses.
+
+Additionally, macOS 27 adds the following domain-0, table-0 endpoints:
+
 | id | name | behavior | inputs | outputs |
 |---:|------|----------|--------|---------|
-| 35 | TAG_PAPT_MULTIPAGE | Set each data frame's tagged-PAPT state, change its PAPT leaf to MTE AttrIndx 4, increment `tag_storage_count` of the backing tag-storage frame, and invalidate the affected translations | `x0`=PA of an array of page PAs, `x1`=count (`1..64`), `x2`=options (`0x100` defers the TLBI) | `SUCCESS`, or `UPDATE_DELAYED_TLBI` when the TLBI is deferred |
-| 36 | UNTAG_PAPT_MULTIPAGE | Clear each data frame's tagged-PAPT state, restore PAPT AttrIndx 0, decrement `tag_storage_count`, and invalidate the affected translations | same | `SUCCESS` |
-| 50 | OUTPUT_AREA | Return the PAPT VA of the CPU's 16 KiB output area; XNU caches it during CPU initialization | `x0`=SPTM logical CPU ID | output-area PAPT VA |
+| 35 | TAG_PAPT_MULTIPAGE | Set each data frame's tagged-PAPT state, change its PAPT leaf to MTE AttrIndx 4, increment `xnu_tag_storage_count` of the backing tag-storage frame, and invalidate the affected translations | `x0`=PA of an array of page PAs, `x1`=count (`1..64`), `x2`=options (`0x100` defers the TLBI, no other options are accepted) | `SUCCESS`, or `UPDATE_DELAYED_TLBI` when the TLBI is deferred |
+| 36 | UNTAG_PAPT_MULTIPAGE | Clear each data frame's tagged-PAPT state, restore PAPT AttrIndx 0, release the backing tag-storage frame's XNU reference, and complete translation invalidation | `x0`=PA of an array of page PAs, `x1`=count (`1..64`) | `SUCCESS` |
 
-Endpoint 18, `REGISTER_EXC_RETURN`, is also required when SK is enabled. It
-takes XNU's exception-return trampoline VA in `x0` and retains it for exception
-delivery; treating this endpoint as a no-op prevents interrupted RingGate calls
-from resuming.
+Allocation tags are backed by a physical-memory range reserved for tag
+storage. One 16 KiB tag-storage frame covers 512 KiB of DRAM. For a data
+page at data_pa, its backing tag-storage frame is located at the fixed address:
+
+```
+tag_storage_start + ((data_pa - dram_base) >> 19) * 0x4000
+```
+
+The handoff fields in sections 3.1 and 3.2 advertise the tag-storage base,
+frame count, and exclusive end. Our emulator initially types the backing range
+as XNU_TAG_STORAGE with zero references. XNU may reclaim unused backing as
+ordinary memory. Before enabling tagged access to a data page, its
+corresponding backing frame must be available and typed XNU_TAG_STORAGE.
+
+TAG_PAPT_MULTIPAGE acquires an XNU reference to that backing; UNTAG releases
+it. The backing may be retyped out of tag storage only when both
+xnu_tag_storage_count and sk_tag_storage_count are zero.
+
+Our emulator initializes the storage bytes to 0xff before starting XNU
+or SK, giving the initial allocations tag 15. Clean and invalidate the
+written storage range and complete the required synchronization before
+either guest begins using it.
 
 ### 3.4 Other required ABI updates
 
@@ -910,6 +965,12 @@ from resuming.
   generic XNU pages and only to endpoint 6.
 - `SIGN_USER_POINTER` and `AUTH_USER_POINTER` take an additional saved JOP key
   in `x4`. `BATCH_SIGN_USER_POINTER` takes it in `x3`.
+- `REGISTER_EXC_RETURN` (endpoint 18) is load bearing when SK is enabled. It
+  takes XNU's exception-return trampoline VA in `x0` and saves it for exception
+  delivery when a RingGate call is interrupted.
+- `OUTPUT_AREA` (endpoint 50) is newly added and returns the PAPT VA of the
+  CPU's 16KiB output area. XNU caches this value during its CPU initialization
+  instead of receiving it in the handoff struct. `x0`=SPTM logical CPU ID
 - A sub-page user root is 1024 bytes containing 128 TTEs. A 16 KiB frame has
   15 usable roots; the final 1024-byte slot is reserved for metadata.
 - Frame type 39 is `XNU_RESTRICTED_IO_RO`; the later frame-type values move up
