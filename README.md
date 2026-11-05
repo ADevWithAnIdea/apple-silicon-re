@@ -7,7 +7,9 @@ Everything here is clean room, nothing tainted
 ```
 ├── agx-re: submodule containing G16/G17 AGX experiments, purely LLM written
 ├── docs: documentation *for humans* to read
+├── isp_data: calibration tables extracted from Apple's camera daemon
 ├── llm_docs: a collection of LLM written docs, not auditted for completeness, correctness, or readability by humans
+├── traces: MMIO traces and shared memory snapshots
 └── README.md: this file
 ```
 
@@ -27,6 +29,9 @@ follows:
   [`LICENSE.GPLv3`](LICENSE.GPLv3).
 
 - **Documentation** — all prose docs
-    is licensed under **Creative Commons Attribution-NonCommercial-ShareAlike
-    4.0 International** (`CC-BY-NC-SA-4.0`); full text in
-    [`LICENSE.CC-BY-NC-SA-4.0`](LICENSE.CC-BY-NC-SA-4.0).
+  are licensed under **Creative Commons Attribution-NonCommercial-ShareAlike
+  4.0 International** (`CC-BY-NC-SA-4.0`); full text in
+  [`LICENSE.CC-BY-NC-SA-4.0`](LICENSE.CC-BY-NC-SA-4.0).
+
+The files in `isp_data/` are considered uncopyrightable hardware facts. Thus,
+they are placed into the public domain following the LICENSE.UNLICENSE.
