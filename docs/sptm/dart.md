@@ -141,7 +141,7 @@ needs some refactoring to fit sptm's implementation.
 ### 2.1 Map and Unmap Table (endpoints 0, 1)
 
 Endpoint 0 installs a DART page-table page for one SID. It determines the root
-level from the SID configuration established during initialization.  For a SID
+level from the SID configuration established during initialization. For a SID
 configured with `FOUR_LEVELS`, level 0 is the root; otherwise, level 1 is the
 root.
 
@@ -153,6 +153,9 @@ writes a table descriptor for the supplied page into the parent table.
 Endpoint 0 does not populate leaf mappings; those are installed by endpoint 2.
 After changing the table topology, SPTM performs the required DART TLB
 invalidation.
+
+On macOS 27.3, for DART 3.x, SPTM sets the `RDPROT` and `WRPROT` bits on
+descriptors pointing to child tables, though an emulator can skip this.
 
 Endpoint 1 unlinks a DART page-table page for one SID. Like endpoint 0, it
 determines the root level from the SID's initialized TCR configuration.
