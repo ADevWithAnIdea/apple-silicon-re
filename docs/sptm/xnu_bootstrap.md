@@ -1,7 +1,6 @@
 # XNU Bootstrap -- Clean-Room Functional Specification (DRAFT)
 
-This document is written against Gravity Bootloader commit
-`6a5bdfff91eb729319f7a53d2620dcb2e7c31f43` on 2026-11-3.
+This document is written against Gravity Bootloader on 2026-11-3.
 
 This document covers the boot handoff and the XNU_BOOTSTRAP table (domain 0,
 table 0).
@@ -934,6 +933,8 @@ Additionally, macOS 27 adds the following domain-0, table-0 endpoints:
 |---:|------|----------|--------|---------|
 | 35 | TAG_PAPT_MULTIPAGE | Set each data frame's tagged-PAPT state, change its PAPT leaf to MTE AttrIndx 4, increment `xnu_tag_storage_count` of the backing tag-storage frame, and invalidate the affected translations | `x0`=PA of an array of page PAs, `x1`=count (`1..64`), `x2`=options (`0x100` defers the TLBI, no other options are accepted) | `SUCCESS`, or `UPDATE_DELAYED_TLBI` when the TLBI is deferred |
 | 36 | UNTAG_PAPT_MULTIPAGE | Clear each data frame's tagged-PAPT state, restore PAPT AttrIndx 0, release the backing tag-storage frame's XNU reference, and complete translation invalidation | `x0`=PA of an array of page PAs, `x1`=count (`1..64`) | `SUCCESS` |
+| 51 | REMAP_REGION_RNX | Remap selected kernel-code pages RO and non executable | `x0`=start kernel VA, `x1`=page count | `SUCCESS` |
+
 
 Allocation tags are backed by a physical-memory range reserved for tag
 storage. One 16 KiB tag-storage frame covers 512 KiB of DRAM. For a data
@@ -957,6 +958,11 @@ Our emulator initializes the storage bytes to 0xff before starting XNU
 or SK, giving the initial allocations tag 15. Clean and invalidate the
 written storage range and complete the required synchronization before
 either guest begins using it.
+
+REMAP_REGION_RNX can be stubbed to NOP, though its actual function is to:
+iterate over every page; check if it has type SPTM_XNU_CODE; retype to SPTM_RO;
+select AttrIndx 0, EL1 RO, EL0 inaccessible, set PXN/UXN, clear DBM; publish
+descriptor updates and invalidate affected translations.
 
 ### 3.4 Other required ABI updates
 
