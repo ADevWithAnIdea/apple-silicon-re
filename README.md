@@ -32,6 +32,3 @@ follows:
   are licensed under **Creative Commons Attribution-NonCommercial-ShareAlike
   4.0 International** (`CC-BY-NC-SA-4.0`); full text in
   [`LICENSE.CC-BY-NC-SA-4.0`](LICENSE.CC-BY-NC-SA-4.0).
-
-The files in `isp_data/` are considered uncopyrightable hardware facts. Thus,
-they are placed into the public domain following the LICENSE.UNLICENSE.
