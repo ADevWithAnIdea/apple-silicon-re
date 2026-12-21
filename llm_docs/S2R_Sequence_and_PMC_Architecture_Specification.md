@@ -4,7 +4,7 @@
 > **Target Platforms & Generations:**
 > - **Gen 26.6.2 (M4-class & A18 Pro):** `t8132` (M4), `t6041` (M4 Pro / M4 Max), `t8140` (A18 Pro)
 > - **Gen 27.x (M5 & M6):** `t8142` (M5), `t6050` (M5 Pro / M5 Max), `t8152` (M6)
-> **Scope Note:** Covers CPU deep-sleep controls, non-coprocessor host pre-S2R hardware/PMU/SMC sequences across board × SoC combinations, and the PMC + Reconfiguration Engine system architecture. Auxiliary coprocessor shutdown sequences are intentionally excluded.
+> **Scope Note:** Covers CPU deep-sleep controls, non-coprocessor host pre-S2R hardware/PMU/SMC sequences across board × SoC combinations, the PMC + Reconfiguration Engine system architecture, and a summary of which coprocessors block S2R if left running or never booted (for full per-coprocessor suspend/resume protocols, see `Coprocessor_Suspend_Resume.md`).
 
 ---
 
@@ -119,3 +119,33 @@ Modern SoC power management and sleep/wake transitions are divided across **five
 - **PMP & CLPC (Tier 3):** PMP (64-bit coprocessor, booted by the host OS after cold boot and restarted on S2R wake) and CLPC handle higher-level thermal, reliability (TDDB), cache-quota, and per-device DVFS policies, feeding their aggregated rail floors down into PMC's Tier-2 voter slots.
 - **External PMU Complex & SMC (Tier 4):** The Always-On SMC manages system-level sleep/wake policy (`MBSE`, `WKTP`, lid/power-button/charger events, and `info-has_slpsmc` external standby), while the multi-chip SPMI PMU hierarchy provides physical buck/LDO rails, RTC wake alarms, persistent boot-stage scratchpad (`0x30` awake / `0x50` asleep), and desktop AC-power-recovery controls (`pm_setting`).
 - **Locked Wake Vector (Tier 5):** Because early boot firmware permanently locks every CPU core's hardware reset vector (`RVBAR`), every core waking from S2R re-enters through the resident secure monitor / boot object with MMU off. The boot object detects a warm wake from DRAM-retained state, restores EL2/secure CPU configuration, and branches to the OS's saved physical resume entry point (which re-enables CPU clusters, restores PMGR/MCC/clock/AIC/SPMI/PMC state, resets the PMU boot-stage byte to `0x30`, and disarms `WD2`).
+
+---
+
+## 4. Coprocessor S2R Blockers & Never-Booted Behavior
+
+Although full per-coprocessor suspend/resume protocols live in `Coprocessor_Suspend_Resume.md`, bring-up requires knowing which coprocessors actually block hardware S2R entry if left running or never booted. Most `user-power-managed` coprocessors (PMP, SMC core, SIO, second-generation primary GPU) receive **no** endpoint-0 sleep message during ordinary S2R; coprocessors only affect S2R through three hardware conditions:
+
+1. **Mandatory-off PMGR power domains (`check-ps-b4-sleep` / `A2M_PS_CHECK` / `axi2af-hack`)** must reach `PS_ACTUAL == 0` with bus/DMA traffic quiesced so the Reconfiguration Engine can enter `A2M` within the 5-second `WD2` timeout.
+2. **In-flight I/O and volatile firmware state** must be flushed before the Reconfiguration Engine cuts SoC rails.
+3. **Always-on / wake-owning coprocessors** must be notified of sleep and have non-wake interrupts quiesced so they coordinate external standby rails and do not immediately trigger a spurious wake.
+
+### 4.1 Effect of Skipping Shutdown on a Running Coprocessor
+
+| Coprocessor Group | Hardware Behavior if Left Running / Un-Messaged | Blocks S2R? |
+| --- | --- | --- |
+| **Display (`DCP` / `DCPEXT`), GPU (`GFX` / `GFX1`), Thunderbolt / Type-C PHY / USB, Accelerators (`ANE`, video, media)** | Powered PMGR domains (`Display` and extensions are explicitly listed in `device-check-ps-b4-sleep`; M4-family / A18 Pro also require all `axi2af` bridge domains off) and active bus/DMA traffic prevent `A2M` completion, causing a **5-second `WD2` timeout reset**. If rails are cut without quiescing, hardware comes back wedged on resume. | **Yes (5 s `WD2` reset)** |
+| **Storage (`ANS2` / NVMe)** | Active queues/DMA can stall memory-controller quiesce or trigger an immediate wake; cutting rails without the vendor NVMe suspend handshake (`CC.SHN = 0b11`, polling `CSTS.SHST == 0b10`) risks FTL/data corruption and an unrecoverable controller on wake. | **Can block / corrupts storage** |
+| **SMC (Always-On)** | The SMC core itself is never stopped across S2R, **but** omitting `MBSE = 'slpw'` and `WKTP = 2` leaves SMC treating the AP as awake, breaking external standby rail drop (`info-has_slpsmc = 1`) and wake attribution. | **Yes (breaks rail drop / wake)** |
+| **SEP (Secure Enclave)** | Core control is hardware-filtered (`cpu-ctrl-filtered`), so the AP cannot halt it via `CPU_CONTROL`; instead, the host sends the control-endpoint sleep opcode (`0x0C`, sub-type `2`, 15 s deadline) and waits for SEP's self-power-gate via PMGR pre-sleep handoff. Skipping this can hold its power gate or break the wake/timebase handshake. | **Can block / break wake** |
+| **AOP / AOP2 / MTP (Touch & Keyboard)** | Remain powered across S2R, so skipping their message-only quiesce does not block rail drop — **but** unquiesced sensor/touch events or unmasked mailbox interrupts will **immediately wake the SoC** after commit. | **Spurious immediate wake** |
+| **PMP, SIO** | Neither receives a host endpoint-0 shutdown message on ordinary S2R. PMP's rail floors are dropped via Tier-2 PMC static voter registers (`Phase F`), and SIO only requires clearing `PS_AUTO_ENABLE` (bit `28`) on `SIO_CPU` (`Phase I`). | **No** |
+
+### 4.2 Coprocessors Never Booted by the Host OS
+
+- **Host-booted coprocessors (`GPU`, `ANE`, media engines, `Thunderbolt` / `Type-C PHY` / `USB`, `MTP`, `AOP`, `PMP`, `SIO`):** Leaving them unbooted **does not block S2R**, provided their PMGR power domains remain powered off (`PS_ACTUAL == 0`). An OS does not need to boot a coprocessor solely to shut it down.
+- **Four exceptions already booted or powered by early boot firmware before the OS starts** (these must still be handled even on a minimal headless bring-up):
+  1. **SMC:** Pre-loaded and running before AP entry; still requires `MBSE = 'slpw'` and `WKTP = 2` before sleep (and `MBSE = 'waka'` on wake).
+  2. **PMC (32-bit ARMv7-M MCU):** Loaded and started by early boot firmware; still requires quiescing static voter floors to `0` (`Phase F`) so SoC and DCS reach `Vmin`/`F1` before `A2M`.
+  3. **Display PMGR Domain:** Early boot firmware leaves the primary display power domain enabled for the boot framebuffer; the host must still power down the display PMGR domain (`PS_ACTUAL == 0`) even if it never boots `DCP` firmware.
+  4. **SEP:** Booted by its own ROM before OS entry; still requires its sleep handshake and self-power-gate handoff if active.
