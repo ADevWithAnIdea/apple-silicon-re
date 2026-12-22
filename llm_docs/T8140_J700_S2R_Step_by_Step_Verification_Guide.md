@@ -390,3 +390,22 @@ From here on, **IRQs/FIQs/SErrors are masked (`DAIF = 0xf`)**, the **MMU and cac
      - `Baku 0xf80c` bit 0 is `1` (RTC alarm fired) and `AON_WAKE` status word 4 bit 3 (`131 = NUB.SPMI0.SW3`) is set.
      - `Baku 0xf703` is **not** a `WD2` reset.
      - DRAM canary survived intact and your warm-wake trampoline ran.
+
+---
+
+## 6. Multi-Cycle S2R Hygiene (Avoiding Failure After ~8–15 Cycles)
+
+Getting one S2R cycle to work does not guarantee repeated cycles will hold. Three housekeeping rules prevent progressive multi-cycle failures:
+
+### 6.1 RTKit `OSLOG` (EP `8`) and `SYSLOG` (EP `2`) Counter Acknowledgments
+- **Failure mode:** S2R succeeds for the first ~8–15 cycles, then `AP_POWER_STATE = 0x0201` (`SLEEP`) suddenly times out on `SMC`, `MTP`, or `DCP` (or the coprocessor asserts on the next cycle).
+- **Hardware/firmware cause:** RTKit coprocessors track log writes with a cumulative 32-bit counter and periodically send a message on **RTKit endpoint `8` (`OSLOG`)** with `bits [63:56] == 0x02` (`OSLOG_LOG`) and `bits [31:0]` carrying the write counter. The firmware holds further notifications and **refuses to acknowledge `AP_POWER_STATE = 0x0201`** until the AP echoes that exact 64-bit message back on endpoint `8`. The same blocking behavior applies to unacknowledged `SYSLOG` messages on **endpoint `2`**.
+- **Required handling:**
+  1. During normal runtime, whenever any RTKit coprocessor sends an EP `8` message with `bits [63:56] == 0x02`, immediately echo the **exact same 64-bit `msg0`** back on EP `8` (even if log buffers are unused or unmapped).
+  2. During the polled/noirq suspend window right before `AP_POWER_STATE = 0x0201`, drain and echo any incoming EP `8` (`OSLOG_LOG`) or EP `2` (`SYSLOG`) messages immediately—never defer their echoes until after wake.
+- **Verification:** Run a 20+ cycle S2R soak test while logging echoed EP `8` messages; **PASS** if every `AP_POWER_STATE = 0x0201` ACK completes in `< 5 ms` with zero timeouts across all cycles.
+
+### 6.2 Baku PMU Boot Stage (`0xf701`) and Failed-Boot Counter (`0xf702`)
+- **On every warm wake:** Restore Baku `0xf701` (`info-leg_scrpad + 1`) from `0x50` (asleep) back to `0x30` (OS running) after SMC wake (`MBSE = 'waka'`), so a subsequent crash or hard power-off is not misclassified by iBoot.
+- **On cold boot:** Zero Baku `0xf702` (`info-leg_scrpad + 2`, which holds two 4-bit `0..15` counters: `boot_error_count` in `[3:0]` and `panic_count` in `[7:4]`). Warm S2R wakes bypass iBoot and do not increment `0xf702`, but repeated unclean test boots without zeroing it will eventually drop the machine into recoveryOS.
+

@@ -407,3 +407,18 @@ From here on, **IRQs/FIQs/SErrors are masked (`DAIF = 0xf`)**, the **MMU and cac
      - Wakes at **~20 s** on the RTC alarm (`Abbey 0x2000` bit 1 set, `AON_WAKE` source `152` set).
      - `Abbey 0xf803` is **not** `0xe3` (WD2 reset).
      - DRAM canary (outside loader heap) survived intact and your warm-wake trampoline ran!
+
+---
+
+## 6. Multi-Cycle S2R Hygiene (Avoiding Failure After ~8–15 Cycles)
+
+### 6.1 RTKit `OSLOG` (EP `8`) and `SYSLOG` (EP `2`) Counter Acknowledgments
+- **Failure mode:** S2R works for the first several cycles (typically ~8–15, or even cycle 2 on MTP), then `AP_POWER_STATE = 0x0201` (`SLEEP`) times out on `SMC`, `MTP`, or `DCP`, or the firmware asserts on a subsequent cycle.
+- **Hardware/firmware cause:** RTKit coprocessors emit cumulative 32-bit log-write counters on **endpoint `8` (`OSLOG`)** with `bits [63:56] == 0x02` (`OSLOG_LOG`) and `bits [31:0]` = counter. While an `OSLOG_LOG` counter (or `SYSLOG` message on **endpoint `2`**) is unacknowledged, the firmware refuses to acknowledge `AP_POWER_STATE = 0x0201`.
+- **Required handling:** Echo every incoming EP `8` (`bits [63:56] == 0x02`) and EP `2` log message verbatim back to the coprocessor both during runtime and inside the polled/noirq suspend window before sending `AP_POWER_STATE = 0x0201`.
+- **Verification:** Run a 20+ cycle S2R soak test; **PASS** if every `AP_POWER_STATE = 0x0201` ACK completes promptly with zero timeouts.
+
+### 6.2 Abbey PMU Boot Stage (`0xf801`) and Failed-Boot Counter (`0xf802`)
+- **On every warm wake:** Restore Abbey `0xf801` from `0x50` back to `0x30` after SMC wake (`MBSE = 'waka'`).
+- **On cold boot:** Zero Abbey `0xf802` (`boot_error_count` in `[3:0]` and `panic_count` in `[7:4]`, both 4-bit `0..15` counters) so repeated unclean test boots do not trigger recoveryOS.
+
